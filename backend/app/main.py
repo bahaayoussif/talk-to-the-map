@@ -1,0 +1,54 @@
+"""FastAPI service: a question in, an Overpass query and map features out."""
+from __future__ import annotations
+
+import httpx
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+from . import llm, nlq
+
+app = FastAPI(title="Talk to the Map")
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
+EXAMPLES = [
+    "cafes within 500 m of a metro station in Berlin",
+    "pharmacies near a hospital in Lisbon",
+    "playgrounds within walking distance of a school in Vienna",
+    "bookshops in Edinburgh",
+]
+
+
+class Question(BaseModel):
+    text: str = Field(min_length=3)
+    bbox: list[float] | None = Field(None, description="[south, west, north, east] of the visible map")
+    dry_run: bool = Field(False, description="build the query but do not send it to Overpass")
+
+
+@app.get("/api/examples")
+def examples():
+    return {"examples": EXAMPLES, "categories": sorted(nlq.CATEGORIES), "llm_enabled": llm.enabled()}
+
+
+@app.post("/api/query")
+def query(q: Question):
+    try:
+        try:
+            parsed, method = nlq.parse(q.text), "rules"
+        except nlq.QueryError:
+            parsed = llm.parse(q.text) if llm.enabled() else None
+            if not parsed:
+                raise
+            method = "llm"
+        ql = nlq.build_query(parsed, q.bbox)
+    except nlq.QueryError as err:
+        raise HTTPException(status_code=422, detail=str(err))
+    out = {"parsed": parsed, "parse_method": method, "overpass_ql": ql, "features": [], "count": 0}
+    if q.dry_run:
+        return out
+    try:
+        out["features"] = nlq.run(ql)
+    except httpx.HTTPError as err:
+        raise HTTPException(status_code=502, detail=f"The Overpass server did not answer: {err}")
+    out["count"] = len(out["features"])
+    return out

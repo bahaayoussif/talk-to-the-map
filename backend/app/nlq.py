@@ -10,11 +10,14 @@ from __future__ import annotations
 
 import os
 import re
+import time
 
 import httpx
 
 OVERPASS_URL = os.getenv("OVERPASS_URL", "https://overpass-api.de/api/interpreter")
 DEFAULT_NEAR_M, WALKING_M, MAX_RESULTS = 300, 800, 200
+# The public server queues requests when busy (30-40 s is common) and answers 429/502/503/504 when the queue is full.
+TIMEOUT_S, RETRIES, BUSY = 90, 3, {429, 502, 503, 504}
 
 # key: (regex of ways people say it, OSM tag filters)
 CATEGORIES: dict[str, tuple[str, list[str]]] = {
@@ -101,7 +104,7 @@ def build_query(parsed: dict, bbox: list[float] | None = None, limit: int = MAX_
     elif bbox and len(bbox) == 4:
         header, scope = "", "({:.5f},{:.5f},{:.5f},{:.5f})".format(*bbox)
     else:
-        raise QueryError('Add a place to the question, for example "... in Lisbon", or move the map and search this area.')
+        raise QueryError('Add a place to the question, for example "... in Berlin", or move the map and search this area.')
     lines = ["[out:json][timeout:25];", header.rstrip()] if header else ["[out:json][timeout:25];"]
     target = _filters(parsed["target_tags"])
     if parsed.get("near_tags"):
@@ -128,7 +131,11 @@ def to_features(elements: list[dict]) -> list[dict]:
 
 
 def run(query: str) -> list[dict]:
-    res = httpx.post(OVERPASS_URL, data={"data": query}, timeout=40,
-                     headers={"User-Agent": "talk-to-the-map-demo/1.0"})
+    for attempt in range(RETRIES + 1):
+        res = httpx.post(OVERPASS_URL, data={"data": query}, timeout=TIMEOUT_S,
+                         headers={"User-Agent": "talk-to-the-map-demo/1.0"})
+        if res.status_code not in BUSY or attempt == RETRIES:
+            break
+        time.sleep(2 * 2 ** attempt)  # 2, 4, 8 s
     res.raise_for_status()
     return to_features(res.json().get("elements", []))

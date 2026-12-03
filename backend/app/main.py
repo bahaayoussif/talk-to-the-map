@@ -13,9 +13,9 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 
 EXAMPLES = [
     "cafes within 500 m of a metro station in Berlin",
-    "pharmacies near a hospital in Lisbon",
-    "playgrounds within walking distance of a school in Vienna",
-    "bookshops in Edinburgh",
+    "pharmacies near a hospital in Hamburg",
+    "playgrounds within walking distance of a school in Paris",
+    "bookshops in Amsterdam",
 ]
 
 

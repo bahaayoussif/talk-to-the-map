@@ -41,6 +41,7 @@ def test_api_dry_run_and_mocked_run(monkeypatch):
     assert dry["count"] == 0 and "shop" in dry["overpass_ql"]
 
     class FakeResponse:
+        status_code = 200
         def raise_for_status(self): pass
         def json(self):
             return {"elements": [{"type": "node", "id": 1, "lat": 55.95, "lon": -3.19, "tags": {"name": "Test Books"}},
@@ -50,3 +51,23 @@ def test_api_dry_run_and_mocked_run(monkeypatch):
     body = client.post("/api/query", json={"text": "bookshops in Edinburgh"}).json()
     assert body["count"] == 2 and body["features"][0]["name"] == "Test Books" and body["features"][1]["name"] == "(unnamed)"
     assert client.post("/api/query", json={"text": "volcanoes in Iceland"}).status_code == 422
+
+
+def test_run_retries_when_overpass_is_busy(monkeypatch):
+    class Busy:
+        status_code = 502
+        def raise_for_status(self): raise nlq.httpx.HTTPError("busy")
+
+    class Ok:
+        status_code = 200
+        def raise_for_status(self): pass
+        def json(self): return {"elements": [{"type": "node", "id": 1, "lat": 1.0, "lon": 2.0}]}
+
+    answers, waits = [Busy(), Busy(), Ok()], []
+    monkeypatch.setattr(nlq.httpx, "post", lambda *a, **k: answers.pop(0))
+    monkeypatch.setattr(nlq.time, "sleep", waits.append)
+    assert len(nlq.run("q")) == 1 and waits == [2, 4]
+
+    monkeypatch.setattr(nlq.httpx, "post", lambda *a, **k: Busy())
+    with pytest.raises(nlq.httpx.HTTPError):
+        nlq.run("q")

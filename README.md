@@ -40,9 +40,12 @@ cd backend && pytest
 docker compose up --build
 ```
 
-Open http://localhost:8080 (API docs at http://localhost:8000/docs). The
-Docker files were written carefully but could not be built in the environment
-that produced this project, so treat the first build as a test.
+Open http://localhost:8080 (API docs at http://localhost:8000/docs).
+
+Measured on an Apple Silicon Mac with Docker 29.9.3, base images already
+pulled: a clean `docker compose build --no-cache` took 17 s, and the images
+are 200 MB (backend) and 50 MB (frontend). The frontend bundle is 296 kB
+(91 kB gzipped).
 
 ## How it works
 
@@ -51,8 +54,6 @@ that produced this project, so treat the first build as a test.
 - `app/main.py`: `POST /api/query` (with `dry_run` to see the query only), `GET /api/examples`.
 
 ## Use real data
-
-The project runs immediately on a small bundled sample. To switch to real data:
 
 No download needed: data comes live from **OpenStreetMap** through the public Overpass API. Set `OVERPASS_URL` to use a different Overpass server.
 
@@ -67,7 +68,10 @@ Any Ollama model works: set `LLM_MODEL`. With Docker: `LLM_ENABLED=1 docker comp
 
 ## What is real and what is not
 
-- Live queries against Overpass were **not run from the build environment**; the tests check the parser and the generated query, and mock the network call. Try the examples first.
+- The 6 tests check the parser, the generated query and the retry logic, and mock the network call (6 passed in 0.23 s on Python 3.13).
+- Live queries were run through the Docker stack against the public Overpass server on 2026-12-03. The four bundled examples returned 200, 25, 200 and 89 places (200 is the result cap) and took 42 to 53 s each.
+- The public server was at capacity during that run: many requests were refused with 502 before any work was done. The backend retries a busy server three times (after 2, 4 and 8 s) and waits up to 90 s per attempt, so a search can be slow, and can still fail with a 502 when the server stays full.
 - The rules know about two dozen place types (see `CATEGORIES`). Anything else needs the language-model path or a new entry.
-- Places are matched by exact name (`in Berlin`). Names shared by several places will search all of them.
+- Places are matched by the exact OpenStreetMap `name`, which is usually the local one. Measured: `in Lisbon` (mapped as Lisboa) and `in Edinburgh` (mapped as City of Edinburgh) return nothing, and `in Vienna` (mapped as Wien) returns playgrounds from other places called Vienna. Names shared by several places will search all of them.
 - The public Overpass server is rate-limited and meant for light use.
+- The language-model path (`LLM_ENABLED=1`, Ollama) was not run and has no tests.

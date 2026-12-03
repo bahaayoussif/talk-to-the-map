@@ -34,7 +34,7 @@ export default function App() {
         <div className="grid">
           <div className="card">
             <h2>How the question was read</h2>
-            <p>Looking for <b>{p.target}</b>{p.near && <> within <b>{p.radius_m} m</b> of a <b>{p.near}</b></>}{p.place && <> in <b>{p.place}</b></>}.</p>
+            <p>Looking for <b>{p.target}</b>{p.near && <> within <b>{p.radius_m} m</b> of a <b>{p.near}</b></>}{p.place && <> in <b>{result.place_found || p.place}</b></>}.</p>
             <pre>{result.overpass_ql}</pre>
           </div>
           <div className="card">

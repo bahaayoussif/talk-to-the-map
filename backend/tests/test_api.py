@@ -5,6 +5,14 @@ from app import llm, nlq
 from app.main import app
 
 client = TestClient(app)
+geocode = nlq.geocode
+
+
+@pytest.fixture(autouse=True)
+def no_place_lookup(monkeypatch):
+    """Keep the tests off the network: places are matched by name unless a test says otherwise."""
+    monkeypatch.setattr(nlq, "geocode", lambda place: None)
+    nlq._places.clear()
 
 
 def test_parse_target_near_radius_place():
@@ -132,3 +140,32 @@ def test_llm_answer_is_cleaned(monkeypatch):
     assert (p["target_tags"], p["near_tags"], p["radius_m"], p["place"]) == (["natural=volcano"], None, None, "Iceland")
     assert reply('{"target_tags": ["dentist"], "place": "Lyon"}') is None
     assert reply("sorry, no idea") is None
+
+
+def test_geocode_picks_the_area_or_the_box(monkeypatch):
+    def found(hit):
+        monkeypatch.setattr(nlq.httpx, "get", lambda *a, **k: Answer(200, hit))
+        return geocode
+
+    edinburgh = [{"osm_type": "relation", "osm_id": 1920901, "display_name": "City of Edinburgh, Scotland", "boundingbox": ["55.8", "56.0", "-3.4", "-3.0"]}]
+    where = found(edinburgh)("Edinburgh")
+    assert where == {"label": "City of Edinburgh, Scotland", "area_id": 3601920901}
+    assert "area(id:3601920901)->.a;" in nlq.build_query(nlq.parse("bookshops in Edinburgh"), where=where)
+
+    copenhagen = [{"osm_type": "node", "osm_id": 13707878, "display_name": "Copenhagen, Denmark", "boundingbox": ["55.5", "55.8", "12.4", "12.7"]}]
+    ql = nlq.build_query(nlq.parse("libraries in Copenhagen"), where=found(copenhagen)("Copenhagen"))
+    assert '(55.50000,12.40000,55.80000,12.70000)' in ql and "area" not in ql
+
+    def down(*a, **k):
+        raise nlq.httpx.ConnectError("down")
+
+    monkeypatch.setattr(nlq.httpx, "get", down)
+    assert geocode("Edinburgh")["area_id"] == 3601920901  # remembered
+    assert geocode("Atlantis") is None
+    assert 'area["name"="Atlantis"];' in nlq.build_query(nlq.parse("cafes in Atlantis"), where=None)
+
+
+def test_api_uses_the_place_lookup(monkeypatch):
+    monkeypatch.setattr(nlq, "geocode", lambda place: {"label": "City of Edinburgh, Scotland", "area_id": 3601920901})
+    dry = client.post("/api/query", json={"text": "bookshops in Edinburgh", "dry_run": True}).json()
+    assert dry["place_found"] == "City of Edinburgh, Scotland" and "area(id:3601920901)" in dry["overpass_ql"]

@@ -40,10 +40,12 @@ def query(q: Question):
             if not parsed:
                 raise
             method = "llm"
-        ql = nlq.build_query(parsed, q.bbox)
+        where = nlq.geocode(parsed.get("place"))
+        ql = nlq.build_query(parsed, q.bbox, where=where)
     except nlq.QueryError as err:
         raise HTTPException(status_code=422, detail=str(err))
-    out = {"parsed": parsed, "parse_method": method, "overpass_ql": ql, "features": [], "count": 0}
+    out = {"parsed": parsed, "parse_method": method, "place_found": where["label"] if where else None,
+           "overpass_ql": ql, "features": [], "count": 0}
     if q.dry_run:
         return out
     try:

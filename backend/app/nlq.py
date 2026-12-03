@@ -15,6 +15,10 @@ import time
 import httpx
 
 OVERPASS_URL = os.getenv("OVERPASS_URL", "https://overpass-api.de/api/interpreter")
+# Looks up which place a name means. Set NOMINATIM_URL to an empty value to match by name only.
+NOMINATIM_URL = os.getenv("NOMINATIM_URL", "https://nominatim.openstreetmap.org/search")
+USER_AGENT = {"User-Agent": "talk-to-the-map-demo/1.0"}
+_places: dict[str, dict] = {}  # successful lookups, so each name is asked for once
 DEFAULT_NEAR_M, WALKING_M, MAX_RESULTS = 300, 800, 200
 # The public server queues requests when busy (30-40 s is common) and answers 429/502/503/504 when the queue is full.
 TIMEOUT_S, RETRIES, BUSY, MAX_WAIT_S = 90, 3, {429, 502, 503, 504}, 30
@@ -95,6 +99,32 @@ def parse(text: str) -> dict:
             "near_tags": CATEGORIES[near][1] if near else None, "radius_m": radius, "place": place}
 
 
+def geocode(place: str) -> dict | None:
+    """Nominatim's best match for a place name: {"label", "area_id"} or, for a place mapped as a point, {"label", "bbox"}.
+
+    None when the lookup is switched off, fails or finds nothing; the query then falls back to matching by name.
+    """
+    if not NOMINATIM_URL or not place:
+        return None
+    key = place.lower()
+    if key not in _places:
+        try:
+            res = httpx.get(NOMINATIM_URL, params={"q": place, "format": "jsonv2", "limit": 1}, timeout=10,
+                            headers={**USER_AGENT, "Accept-Language": "en"})
+            res.raise_for_status()
+            hit = res.json()[0]
+            found = {"label": hit["display_name"]}
+            if hit["osm_type"] in ("relation", "way"):  # Overpass area ids are the OSM id plus a fixed offset
+                found["area_id"] = int(hit["osm_id"]) + (3_600_000_000 if hit["osm_type"] == "relation" else 2_400_000_000)
+            else:
+                south, north, west, east = (float(v) for v in hit["boundingbox"])
+                found["bbox"] = [south, west, north, east]
+        except (httpx.HTTPError, LookupError, ValueError, TypeError):
+            return None
+        _places[key] = found
+    return _places[key]
+
+
 def _filters(tags: list[str]) -> str:
     out = []
     for tag in tags:
@@ -107,9 +137,13 @@ def _filters(tags: list[str]) -> str:
     return "".join(out)
 
 
-def build_query(parsed: dict, bbox: list[float] | None = None, limit: int = MAX_RESULTS) -> str:
-    """bbox is [south, west, north, east], used when the question names no place."""
-    if parsed.get("place"):
+def build_query(parsed: dict, bbox: list[float] | None = None, limit: int = MAX_RESULTS, where: dict | None = None) -> str:
+    """bbox is [south, west, north, east], used when the question names no place. where is the result of geocode()."""
+    if parsed.get("place") and where and where.get("area_id"):
+        header, scope = f"area(id:{int(where['area_id'])})->.a;\n", "(area.a)"
+    elif parsed.get("place") and where and where.get("bbox"):
+        header, scope = "", "({:.5f},{:.5f},{:.5f},{:.5f})".format(*where["bbox"])
+    elif parsed.get("place"):
         name = parsed["place"].replace('"', "").replace("\\", "")
         # OSM names are local ("München"); name:en catches the English one ("Munich"). "the Bronx" is mapped as "The Bronx".
         names = [name] if not name.lower().startswith("the ") else ["The " + name[4:], name[4:]]
@@ -157,8 +191,7 @@ def run(query: str) -> list[dict]:
     res, timed_out = None, False
     for attempt in range(RETRIES + 1):
         try:
-            res = httpx.post(OVERPASS_URL, data={"data": query}, timeout=TIMEOUT_S,
-                             headers={"User-Agent": "talk-to-the-map-demo/1.0"})
+            res = httpx.post(OVERPASS_URL, data={"data": query}, timeout=TIMEOUT_S, headers=USER_AGENT)
         except httpx.TimeoutException:
             if timed_out:  # one more try is enough; a third would keep the user waiting for minutes
                 raise OverpassTimeout(f"no answer within {TIMEOUT_S} s, twice")

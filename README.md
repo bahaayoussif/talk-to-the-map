@@ -68,10 +68,11 @@ Any Ollama model works: set `LLM_MODEL`. With Docker: `LLM_ENABLED=1 docker comp
 
 ## What is real and what is not
 
-- The 6 tests check the parser, the generated query and the retry logic, and mock the network call (6 passed in 0.23 s on Python 3.13).
-- Live queries were run through the Docker stack against the public Overpass server on 2026-12-03. The four bundled examples returned 200, 25, 200 and 89 places (200 is the result cap) and took 42 to 53 s each.
-- The public server was at capacity during that run: many requests were refused with 502 before any work was done. The backend retries a busy server three times (after 2, 4 and 8 s) and waits up to 90 s per attempt, so a search can be slow, and can still fail with a 502 when the server stays full.
-- The rules know about two dozen place types (see `CATEGORIES`). Anything else needs the language-model path or a new entry.
-- Places are matched by the exact OpenStreetMap `name`, which is usually the local one. Measured: `in Lisbon` (mapped as Lisboa) and `in Edinburgh` (mapped as City of Edinburgh) return nothing, and `in Vienna` (mapped as Wien) returns playgrounds from other places called Vienna. Names shared by several places will search all of them.
+- The 11 tests check the parser, the generated query, the retry, timeout and rate-limit handling, and the cleaning of the language model's answer. They mock every network call (11 passed in 0.2 s on Python 3.13).
+- Live queries were run against the public Overpass server on 2026-12-03. Of 15 varied questions, 14 returned places and 1 returned nothing (`libraries in Copenhagen`). Each took 38 to 102 s; the server was at capacity and refused many requests before doing any work.
+- A busy or rate-limiting server (429, 502, 503, 504) is retried three times, waiting 2, 4 and 8 s or the server's `Retry-After` (30 s at most). A request that gets no answer in 90 s is retried once. After that the API answers 503 (busy, with `Retry-After`) or 504 (too slow), so a search can be slow and can still fail.
+- The rules know about two dozen place types (see `CATEGORIES`). Anything else needs the language-model path or a new entry. A type the rules do not know can be mistaken for one they do: `veterinarians within 1 km of a dog park` is read as a search for parks.
+- Places are matched by the exact OpenStreetMap `name` or English name (`name:en`), so `in Munich`, `in Prague`, `in Lisbon` and `in the Bronx` work. A place whose boundary carries neither name is not found: `in Copenhagen` and `in Edinburgh` return nothing.
+- Names shared by several places search all of them. Measured: `in Vienna` also returns places in Ohio, `in Dublin` in Ohio, `in Paris` in Tennessee, and `in San Francisco` in Ecuador and Spain.
 - The public Overpass server is rate-limited and meant for light use.
-- The language-model path (`LLM_ENABLED=1`, Ollama) was not run and has no tests.
+- The language-model path was run with llama3.2 in the Ollama container (CPU, 3 to 11 s per question) on 8 questions the rules cannot handle. It named the right place in all 8, but chose a tag that exists in OpenStreetMap for only 1 (`volcanoes in Iceland` -> `natural=volcano`, 114 places live). The others got plausible but wrong tags such as `shop=dentist` or `shop=post_office`, which find nothing. Treat this path as a fallback that often returns an empty map; a larger model may do better and was not tried.

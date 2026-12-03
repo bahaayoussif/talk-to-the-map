@@ -48,6 +48,12 @@ def query(q: Question):
         return out
     try:
         out["features"] = nlq.run(ql)
+    except nlq.OverpassBusy as err:
+        raise HTTPException(status_code=503, headers={"Retry-After": "30"},
+                            detail=f"The Overpass server is busy or rate-limiting ({err}). Wait half a minute and try again.")
+    except nlq.OverpassTimeout as err:
+        raise HTTPException(status_code=504,
+                            detail=f"The Overpass server took too long ({err}). Try a smaller area or radius.")
     except httpx.HTTPError as err:
         raise HTTPException(status_code=502, detail=f"The Overpass server did not answer: {err}")
     out["count"] = len(out["features"])

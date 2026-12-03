@@ -17,7 +17,7 @@ import httpx
 OVERPASS_URL = os.getenv("OVERPASS_URL", "https://overpass-api.de/api/interpreter")
 DEFAULT_NEAR_M, WALKING_M, MAX_RESULTS = 300, 800, 200
 # The public server queues requests when busy (30-40 s is common) and answers 429/502/503/504 when the queue is full.
-TIMEOUT_S, RETRIES, BUSY = 90, 3, {429, 502, 503, 504}
+TIMEOUT_S, RETRIES, BUSY, MAX_WAIT_S = 90, 3, {429, 502, 503, 504}, 30
 
 # key: (regex of ways people say it, OSM tag filters)
 CATEGORIES: dict[str, tuple[str, list[str]]] = {
@@ -47,17 +47,26 @@ CATEGORIES: dict[str, tuple[str, list[str]]] = {
 }
 RELATION = re.compile(r"\b(within|near|nearby|close to|next to|around|by|walking distance)\b", re.I)
 RADIUS = re.compile(r"within\s+(\d+(?:\.\d+)?)\s*(km|kilomet(?:er|re)s?|m|met(?:er|re)s?)\b", re.I)
-PLACE = re.compile(r"\bin\s+((?:the\s+)?[A-Z][\w'’.-]*(?:[ ,]+[A-Z][\w'’.-]*)*)\s*\??\s*$")
+PLACE = re.compile(r"\b[Ii]n\s+((?:the\s+)?[A-Z][\w'’.-]*(?:[ ,]+[A-Z][\w'’.-]*)*)")
 
 
 class QueryError(ValueError):
     """The question could not be turned into a map query."""
 
 
+class OverpassBusy(RuntimeError):
+    """The Overpass server kept refusing the request (rate limit or full queue)."""
+
+
+class OverpassTimeout(RuntimeError):
+    """The Overpass server did not finish the query in time."""
+
+
 def parse(text: str) -> dict:
-    place_match = PLACE.search(text.strip())
-    place = place_match[1].strip() if place_match else None
-    body = text[: place_match.start()] if place_match else text
+    places = list(PLACE.finditer(text))
+    place_match = places[-1] if places else None  # the place can sit anywhere: "parks in Paris with a playground nearby"
+    place = place_match[1].strip(" ,.") if place_match else None
+    body = text[: place_match.start()] + " " + text[place_match.end():] if place_match else text
 
     found = []
     for key, (pattern, tags) in CATEGORIES.items():
@@ -71,8 +80,10 @@ def parse(text: str) -> dict:
     relation = RELATION.search(body)
     target, near = found[0][2], None
     if relation:
-        after = [k for s, _, k in found if s > relation.start() and k != target]
-        near = after[0] if after else None
+        others = [(s, k) for s, _, k in found if k != target]
+        after = [k for s, k in others if s > relation.start()]
+        # "... with a playground nearby": the relation word comes last, so take the second thing named
+        near = after[0] if after else others[0][1] if others else None
     radius = None
     if near:
         r = RADIUS.search(body)
@@ -99,8 +110,11 @@ def _filters(tags: list[str]) -> str:
 def build_query(parsed: dict, bbox: list[float] | None = None, limit: int = MAX_RESULTS) -> str:
     """bbox is [south, west, north, east], used when the question names no place."""
     if parsed.get("place"):
-        name = parsed["place"].replace('"', "")
-        header, scope = f'area["name"="{name}"]->.a;\n', "(area.a)"
+        name = parsed["place"].replace('"', "").replace("\\", "")
+        # OSM names are local ("München"); name:en catches the English one ("Munich"). "the Bronx" is mapped as "The Bronx".
+        names = [name] if not name.lower().startswith("the ") else ["The " + name[4:], name[4:]]
+        areas = "".join(f'area["{key}"="{n}"];' for n in names for key in ("name", "name:en"))
+        header, scope = f"({areas})->.a;\n", "(area.a)"
     elif bbox and len(bbox) == 4:
         header, scope = "", "({:.5f},{:.5f},{:.5f},{:.5f})".format(*bbox)
     else:
@@ -130,12 +144,37 @@ def to_features(elements: list[dict]) -> list[dict]:
     return features
 
 
+def _wait(res, attempt: int) -> float:
+    """Seconds to wait before the next try: the server's Retry-After if it sent one, else 2, 4, 8."""
+    try:
+        asked = float(res.headers.get("Retry-After", 0))
+    except ValueError:
+        asked = 0
+    return min(max(asked, 2 * 2 ** attempt), MAX_WAIT_S)
+
+
 def run(query: str) -> list[dict]:
+    res, timed_out = None, False
     for attempt in range(RETRIES + 1):
-        res = httpx.post(OVERPASS_URL, data={"data": query}, timeout=TIMEOUT_S,
-                         headers={"User-Agent": "talk-to-the-map-demo/1.0"})
-        if res.status_code not in BUSY or attempt == RETRIES:
+        try:
+            res = httpx.post(OVERPASS_URL, data={"data": query}, timeout=TIMEOUT_S,
+                             headers={"User-Agent": "talk-to-the-map-demo/1.0"})
+        except httpx.TimeoutException:
+            if timed_out:  # one more try is enough; a third would keep the user waiting for minutes
+                raise OverpassTimeout(f"no answer within {TIMEOUT_S} s, twice")
+            timed_out = True
+            continue
+        if res.status_code not in BUSY:
             break
-        time.sleep(2 * 2 ** attempt)  # 2, 4, 8 s
+        if attempt < RETRIES:
+            time.sleep(_wait(res, attempt))
+    if res is None:
+        raise OverpassTimeout(f"no answer within {TIMEOUT_S} s")
+    if res.status_code in BUSY:
+        raise OverpassBusy(f"status {res.status_code} after {RETRIES + 1} tries")
     res.raise_for_status()
-    return to_features(res.json().get("elements", []))
+    data = res.json()
+    remark = data.get("remark", "")  # Overpass reports its own query timeout inside a 200 answer
+    if "timed out" in remark or "out of memory" in remark:
+        raise OverpassTimeout(remark)
+    return to_features(data.get("elements", []))
